@@ -77,8 +77,8 @@ function parseEnvironment(line: string): Record<string, string> {
   return env;
 }
 
-function parseUnit(path: string): SvcResult {
-  const text = fileIo.readTextSync(path);
+async function parseUnit(path: string): Promise<SvcResult> {
+  const text: string = await fileIo.readText(path);
   let bin = '', log = '';
   let args: string[] = [];
   const env: Record<string, string> = {} as Record<string, string>;
@@ -177,8 +177,25 @@ struct Index {
   private services: ServiceState[] = [];
   private refreshTimer: number = -1;
 
+  private pageVersion: number = 0;
+  private refreshTail: Promise<void> = Promise.resolve();
+  private refreshQueued: boolean = false;
+
+  // 串行刷新，读取期间的多个请求合并为下一次刷新。
+  refresh(): Promise<void> {
+    if (this.refreshQueued) return this.refreshTail;
+    this.refreshQueued = true;
+    const version: number = this.pageVersion;
+    this.refreshTail = this.refreshTail.then((): Promise<void> => {
+      if (version === this.pageVersion) this.refreshQueued = false;
+      return this.readServices(version);
+    });
+    return this.refreshTail;
+  }
+
   // 读配置 -> 解析每个服务 -> 查 pidfile 得到状态
-  refresh(): void {
+  private async readServices(version: number): Promise<void> {
+    if (version !== this.pageVersion) return;
     const next: ServiceState[] = [];
     let running = 0, stopped = 0, disabled = 0, errors = 0;
     try {
@@ -190,12 +207,13 @@ struct Index {
         const env: Record<string, string> = app.env ?? ({} as Record<string, string>);
         if (app.type === 'unit' && app.unit) {
           try {
-            const u = parseUnit(app.unit);
+            const u: SvcResult = await parseUnit(app.unit);
             bin = u.bin; args = u.args; log = u.log;
             for (const k of Object.keys(u.env)) env[k] = u.env[k];
           } catch (e) {
             bin = '';
           }
+          if (version !== this.pageVersion) return;
         }
         let status: string = 'none';
         let pid: number = 0;
@@ -275,18 +293,30 @@ struct Index {
     for (const s of this.services) {
       if (s.enabled && s.status !== 'started') this.startOne(s);
     }
-    setTimeout(() => { this.refresh(); }, 600);
+    const version: number = this.pageVersion;
+    setTimeout(() => {
+      if (version === this.pageVersion) this.refresh();
+    }, 600);
   }
 
   aboutToAppear(): void {
-    this.refresh();
+    this.pendingService = '';
+    const version: number = this.pageVersion;
     // 首次启动自动拉起所有启用服务（Harbor 的核心职责）
-    setTimeout(() => { this.startAll(); }, 1500);
+    this.refresh().then(() => {
+      if (version !== this.pageVersion) return;
+      setTimeout(() => {
+        if (version === this.pageVersion) this.startAll();
+      }, 1500);
+    });
     // 每 5 秒刷新，看门狗/定时器拉起的服务实时反映
     this.refreshTimer = setInterval(() => { this.refresh(); }, 5000);
   }
 
   aboutToDisappear(): void {
+    this.pageVersion++;
+    this.refreshQueued = false;
+    this.refreshTail = Promise.resolve();
     if (this.refreshTimer >= 0) clearInterval(this.refreshTimer);
   }
 
@@ -330,8 +360,11 @@ struct Index {
     if (action !== '启动') this.stopOne(service);
     if (action === '启动') this.startOne(service);
     if (action === '重启') setTimeout(() => { this.startOne(service); }, 400);
-    setTimeout(() => {
-      this.refresh();
+    const version: number = this.pageVersion;
+    setTimeout(async (): Promise<void> => {
+      if (version !== this.pageVersion) return;
+      await this.refresh();
+      if (version !== this.pageVersion) return;
       const current = this.services.find((item: ServiceState) => item.pidfile === service.pidfile);
       const running = current?.status === 'started';
       if (this.selected?.pidfile === service.pidfile) {
